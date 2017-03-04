@@ -1,0 +1,499 @@
+Welcome to the UpdateTool wiki!
+package com.huawei.upgradetool.dsware.service.impl;
+
+import com.huawei.upgradetool.bean.ManageNodeBean;
+import com.huawei.upgradetool.bean.NodeBean;
+import com.huawei.upgradetool.bean.NodeType;
+import com.huawei.upgradetool.bean.OperationResult;
+import com.huawei.upgradetool.bean.ServiceType;
+import com.huawei.upgradetool.bean.State;
+import com.huawei.upgradetool.command.CommandFactory;
+import com.huawei.upgradetool.common.ServiceContext;
+import com.huawei.upgradetool.common.constats.CommandName;
+import com.huawei.upgradetool.common.constats.ErrorCode;
+import com.huawei.upgradetool.common.constats.ParamKey;
+import com.huawei.upgradetool.common.constats.RetCode;
+import com.huawei.upgradetool.common.exception.UpgradeToolException;
+import com.huawei.upgradetool.common.utils.CommonUtils;
+import com.huawei.upgradetool.common.utils.IdentifierUtils;
+import com.huawei.upgradetool.common.utils.PkgVerCheckUtils;
+import com.huawei.upgradetool.common.utils.SpringExtendUtils;
+import com.huawei.upgradetool.dao.TaskDao;
+import com.huawei.upgradetool.dsware.common.constants.LogicNodeType;
+import com.huawei.upgradetool.dsware.service.iface.IDsWareActiveService;
+import com.huawei.upgradetool.resource.ResourceUtils;
+import org.apache.log4j.Logger;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Created by z00390414 on 2017/1/11.
+ */
+@Service("dsWareActiveService")
+public class DsWareActiveServiceImpl implements IDsWareActiveService {
+    private static final Logger logger = Logger.getLogger(DsWareActiveServiceImpl.class);
+
+
+    private final DsWareActiveDaoImpl dsWareActiveDao;
+    private final DsWareConfigXmlHandleImpl dsWareConfigXmlHandle;
+
+    @Autowired
+    public DsWareActiveServiceImpl(DsWareActiveDaoImpl dsWareActiveDao, DsWareConfigXmlHandleImpl dsWareConfigXmlHandle) {
+        this.dsWareActiveDao = dsWareActiveDao;
+        this.dsWareConfigXmlHandle = dsWareConfigXmlHandle;
+    }
+
+    @Override
+    public int activeDswareServiceCommit(ServiceContext cxt) throws UpgradeToolException {
+        logger.info("enter to activeDswareServiceCommit()  ");
+        int retCode;
+        if (null == cxt) {
+            logger.error("activeDswareServiceCommit() cxt is null");
+            return RetCode.INNER_ERROR;
+        }
+
+
+        String activeMode = (String) cxt.get(ParamKey.ACTIVE_ACTION);
+        List<String> groupIdList = new ArrayList<String>();
+
+        retCode = getGroupIdList(groupIdList, cxt);
+
+        if (retCode != RetCode.OK) {
+            logger.error("activeDswareServiceCommit getGroupIdList is error");
+            return retCode;
+        }
+
+//        多个GroupId下发多次命令;
+        for (int index = 0; index < groupIdList.size(); index++) {
+            String groupId = groupIdList.get(index);
+            List<String> groupIdOne = Collections.singletonList(groupId);
+//            operationResultList = dsWareActiveDao.queryOpaOperationResultsByGroupIds(groupIdOne);
+
+            List<NodeBean> nodeBeanList = dsWareActiveDao.getActiveNodesByGroupIds(groupIdOne);
+            if (nodeBeanList.isEmpty()) {
+                logger.error("active commit nodeList is Empty" + groupIdList, new UpgradeToolException("error"));
+                retCode = RetCode.INNER_ERROR;
+            }
+            logger.info(" groupId = " + groupId + " has Nodes  number  " + nodeBeanList.size());
+            ServiceContext cxtTemp = new ServiceContext();
+            cxtTemp.setData(cxt.getData());
+
+//
+            cxtTemp.put(ParamKey.NODEBEAN_LIST, nodeBeanList);
+            cxtTemp.put(ParamKey.GROUP_ID, groupIdList.get(index));
+
+
+            if ("active".equalsIgnoreCase(activeMode)) {
+//                if (dsWareActiveDao.isAllNodesActiveStatusByGroupId(groupId, State.SUCCESS.getValue())) {
+//                    logger.error("active commit groupId = " + groupId + " already active succeeded ");
+//                    continue;
+//                }
+                startInitDsWareTaskDB(cxtTemp, groupId, nodeBeanList, activeMode);
+                CommandFactory.getInstance().scheduleCommand(cxtTemp, CommandName.DSWARE_ACTIVE);
+            } else {
+
+//                if (dsWareActiveDao.isAllNodesActiveStatusByGroupId(groupId, State.CANCEL.getValue())) {
+//                    logger.error("active commit groupId = " + groupId + " already deactive succeeded ");
+//                    continue;
+//                }
+                startInitDsWareTaskDB(cxtTemp, groupId, nodeBeanList, activeMode);
+                CommandFactory.getInstance().scheduleCommand(cxtTemp, CommandName.DSWARE_DEACTIVE);
+            }
+        }
+
+        return retCode;
+    }
+
+    @Override
+    public int activeDswareServiceCheck(ServiceContext cxt) throws UpgradeToolException {
+
+        logger.info("enter to activeDswareServiceCheck()  ");
+        int retCode;
+        if (null == cxt) {
+            logger.error("activeDswareServiceCheck() cxt is null");
+            return RetCode.INNER_ERROR;
+        }
+        String projectId = cxt.getString(ParamKey.PROJECT_ID);
+        String activeMode = (String) cxt.get(ParamKey.ACTIVE_ACTION);
+        List<String> groupIdList = new ArrayList<String>();
+
+        if (CommonUtils.isNull(projectId) || CommonUtils.isNull(activeMode)) {
+            logger.error("activeDswareServiceCheck() cxt is null");
+            return RetCode.INNER_ERROR;
+        }
+
+
+        boolean isSupportActiveFromCfgXml;
+        isSupportActiveFromCfgXml = dsWareConfigXmlHandle.isSupportActiveFromCfgXml(projectId, NodeType.DSM) ||
+                dsWareConfigXmlHandle.isSupportActiveFromCfgXml(projectId, NodeType.DSA);
+
+        retCode = getGroupIdList(groupIdList, cxt);
+
+        if (RetCode.OK != retCode) {
+            logger.error("activeDswareServiceCommit getGroupIdList is error");
+            return retCode;
+        }
+        if (CommonUtils.isNull(groupIdList)) {
+            logger.error("groupIdList is null", new UpgradeToolException("error"));
+            return RetCode.INNER_ERROR;
+        }
+        //        判定配置文件是否支持激活操作。
+        if (!isSupportActiveFromCfgXml) {
+            logger.info("projectId = " + projectId + " not SupportActiveFromCfgXml  ,groupId = " + groupIdList);
+            return RetCode.DSWARE_DEACTIVE_SERVICE_NOT_SUPPORT;
+        }
+//        2017年2月7日15:07:57 判定是否能够进行激活操作
+        if (!dsWareActiveDao.isSatisfyActiveCheckByGroupId(groupIdList)) {
+            retCode = RetCode.DSWARE_ALREADY_NOT_UPDATE_SECEDED_ALL;
+            return retCode;
+        }
+
+        if (dsWareActiveDao.isCommitByGroupId(groupIdList)) {
+//            2017年2月7日19:50:39 错误码提示更改 TODO
+            retCode = RetCode.DSWARE_ALREADY_COMMIT_NOT_SUPPORT_ACTION;
+            return retCode;
+        }
+        if (dsWareActiveDao.isHaveOtherTaskRunning(groupIdList)) {
+            logger.error("dsware has other  task running");
+            retCode = RetCode.DSWARE_HAVE_RUNNING_TASK;
+            return retCode;
+        }
+
+        List<OperationResult> operationResultList = dsWareActiveDao.queryOpaOperationResultsByGroupIds(groupIdList);
+        if (CommonUtils.isNull(operationResultList)) {
+            logger.error("operationResultList is null", new UpgradeToolException("operationResultList"));
+            return RetCode.INNER_ERROR;
+        }
+//        operationResultList 为要判定的结果对象。
+
+        logger.info("activeDswareServiceCheck...  " + " \r project id = " + projectId + " \r node id size =" + operationResultList.size());
+//      处理激活和去激活判定
+        retCode = activeCheckHandle(activeMode, groupIdList, operationResultList);
+        return retCode;
+    }
+
+    /**
+     * @param groupIdList               所选节点所在的group
+     * @param projectId                 当前工程id
+     * @param isSupportActiveFromCfgXml 配置文件是否支持激活操作
+     * @param cxt
+     * @return
+     * @throws UpgradeToolException
+     */
+    private int getGroupIdList(List<String> groupIdList, ServiceContext cxt) throws UpgradeToolException {
+        List<?> nodeMapLst = (List<?>) cxt.get(ParamKey.NODE_LIS);
+        List<?> toposMapLst = (List<?>) cxt.get(ParamKey.TOPO_LIS);
+
+        if (CommonUtils.isNull(nodeMapLst) && CommonUtils.isNull(toposMapLst)) {
+            logger.error("activeDswareServiceCheck error,node list is null");
+            cxt.put("retCode", RetCode.ERROR_OCCUR);
+            cxt.put(ParamKey.ERROR_CODE, ErrorCode.TOOL_INNER_ERROR);
+            cxt.put(ParamKey.ERROR_DESCR, ResourceUtils.getErrorCodeLocalValue(ErrorCode.TOOL_INNER_ERROR));
+            return RetCode.INNER_ERROR;
+        } else if (CommonUtils.isNull(nodeMapLst)) {
+//           走左侧树判定
+            List<Map<String, String>> toposList = ((List<Map<String, String>>) toposMapLst);
+            //2017年1月20日10:59:28groupId确认。
+            for (Map<String, String> toposTemp : toposList) {
+                if (!groupIdList.contains(toposTemp.get((ParamKey.GROUP_ID)))) {
+                    groupIdList.add(toposTemp.get(ParamKey.GROUP_ID));
+                }
+            }
+
+        } else if (CommonUtils.isNull(toposMapLst)) {
+//            走右侧节点
+            List<Map<String, String>> nodesList = ((List<Map<String, String>>) nodeMapLst);
+            for (Map<String, String> nodesTemp : nodesList) {
+                String type = nodesTemp.get(ParamKey.TYPE);
+                String nodeId = nodesTemp.get(ParamKey.ID);
+//              走FSM
+                if (type.equalsIgnoreCase("fsm")) {
+                    String groupId = dsWareActiveDao.getFsmGroupIdByNodeId(nodeId);
+                    if (!groupIdList.contains(groupId)) {
+                        groupIdList.add(groupId);
+                    }
+//                    2017年2月7日17:01:26 勾选右侧节点可能位于多个Group中。故删除break;
+                } else {
+//                    走FSA
+                    String groupId = dsWareActiveDao.getFsaGroupIdByNodeId(nodeId);
+                    if (!groupIdList.contains(groupId)) {
+                        groupIdList.add(groupId);
+                    }
+                }
+            }
+        }
+        return RetCode.OK;
+    }
+
+    private int activeCheckHandle(final String activeMode, List<String> groupIdList, List<OperationResult> operationResultList) {
+        if (CommonUtils.isNull(operationResultList)) {
+            return RetCode.INNER_ERROR;
+        }
+        Set<Boolean> booleanSet = new HashSet<Boolean>();
+        if ("active".equalsIgnoreCase(activeMode)) {
+//            允许进行激活
+            for (OperationResult operationResultTemp : operationResultList) {
+                int activeResult = operationResultTemp.getActiveResult();//== State.SUCCESS.getValue()
+                int upgradeResult = operationResultTemp.getUpgradeResult();
+
+                if (upgradeResult == State.SUCCESS.getValue()) {
+                    booleanSet.add(true);
+                } else {
+                    booleanSet.add(false);
+                }
+            }
+
+        } else if ("deactive".equalsIgnoreCase(activeMode)) {
+//            允许进行去激活
+            for (OperationResult operationResultTemp : operationResultList) {
+                int activeResult = operationResultTemp.getActiveResult();//== State.SUCCESS.getValue()
+                int upgradeResult = operationResultTemp.getUpgradeResult();
+                int commitResult = operationResultTemp.getCommitResult();
+
+                if (upgradeResult == State.SUCCESS.getValue() && (activeResult != State.INVALID.getValue()) && commitResult == State.INVALID.getValue()) {
+                    booleanSet.add(true);
+                } else {
+                    booleanSet.add(false);
+                }
+            }
+
+        } else {
+            logger.error("activeMode error");
+        }
+        if (booleanSet.contains(false) || !booleanSet.contains(true)) {
+            return RetCode.DSWARE_ACTIVE_DEACTIVE_NOT_ALLOW;
+        } else {
+//            booleanSet.clear();
+            return RetCode.OK;
+        }
+    }
+
+    /**
+     * 初始化任务数据库
+     *
+     * @param cxt
+     * @param groupId
+     * @param nodeBeanList
+     * @param activeMode
+     */
+    private void startInitDsWareTaskDB(ServiceContext cxt, String groupId, List<NodeBean> nodeBeanList, String activeMode) {
+        //       StepDb清除。 2017年2月6日11:54:06
+        dsWareActiveDao.clearStepDb(groupId);
+        String taskUri = IdentifierUtils.createIndex();
+//        2017年2月20日16:28:19 context中加入taskUri，下发命令只用
+        cxt.put(ParamKey.TASK_URI, taskUri);
+        // 更新激活提交为等待状态。
+        if ("active".equalsIgnoreCase(activeMode)) {
+            dsWareActiveDao.updateTaskByGroupId(groupId, ServiceType.DSWARESERVICEACTIVE, State.QUEUEING, taskUri);
+        } else {
+            dsWareActiveDao.updateTaskByGroupId(groupId, ServiceType.DSWARESERVICEDEACTIVE, State.QUEUEING, taskUri);
+        }
+    }
+
+    /**
+     * 拆分nodeList by LogicNodeType
+     *
+     * @param nodeBeanList
+     * @return
+     */
+    @Override
+    public Map<NodeType, List<NodeBean>> splitNodesByNodeType(List<NodeBean> nodeBeanList) {
+        Map<NodeType, List<NodeBean>> nodeTypeListMap = new HashMap<NodeType, List<NodeBean>>();
+
+        for (NodeBean nodeBeanTemp : nodeBeanList) {
+            NodeType nodeType = NodeType.getNodeType(nodeBeanTemp.getNodeType());
+
+            if (!nodeTypeListMap.containsKey(nodeType)) {
+                nodeTypeListMap.put(nodeType, new ArrayList<NodeBean>());
+            }
+            nodeTypeListMap.get(nodeType).add(nodeBeanTemp);
+
+        }
+        return nodeTypeListMap;
+    }
+
+    /**
+     * 拆分nodeList by LogicNodeType
+     *
+     * @param nodeBeanList
+     * @return
+     */
+    @Override
+    public Map<LogicNodeType, List<NodeBean>> splitNodesByLogicNodeType(List<NodeBean> nodeBeanList) {
+        Map<LogicNodeType, List<NodeBean>> nodeTypeListMap = new HashMap<LogicNodeType, List<NodeBean>>();
+
+        for (NodeBean nodeBeanTemp : nodeBeanList) {
+            LogicNodeType nodeType = LogicNodeType.getNodeType(nodeBeanTemp.getLogicNodeType());
+
+            if (!nodeTypeListMap.containsKey(nodeType)) {
+                nodeTypeListMap.put(nodeType, new ArrayList<NodeBean>());
+            }
+            nodeTypeListMap.get(nodeType).add(nodeBeanTemp);
+
+        }
+        return nodeTypeListMap;
+    }
+
+    @Override
+    public int isSupportCommit(String projectId) throws UpgradeToolException {
+        List<String> groupIdList = dsWareActiveDao.getGroupIdListByProjectId(projectId);
+//        2017年2月27日19:20:33异常加固。
+        if (CommonUtils.isNull(groupIdList)) {
+            logger.error("groupId list is null, projectId =" + projectId);
+            return RetCode.INNER_ERROR;
+        }
+        Map<String, Boolean> rstMap = dsWareActiveDao.isCommitCheckOk(groupIdList);
+        if (CommonUtils.isNull(groupIdList)) {
+            logger.error("groupId list is null, projectId =" + projectId);
+            return RetCode.INNER_ERROR;
+        }
+
+        if (!rstMap.containsValue(true)) {
+            return RetCode.DSWARE_DEACTIVE_SERVICE_NOT_ACTIVE;
+        } else if (rstMap.containsValue(true) && rstMap.containsValue(false)) {
+            if (!isVbsMultiplyUseAndCanCommitRollBack(groupIdList, State.SUCCESS)) {
+                return RetCode.DSWARE_DEACTIVE_SERVICE_NOT_ACTIVE;
+            }
+            return RetCode.DSWARE_MORE_COMMIT_ACTIVE_SECEDED;
+        } else {
+            if (!isVbsMultiplyUseAndCanCommitRollBack(groupIdList, State.SUCCESS)) {
+                return RetCode.DSWARE_DEACTIVE_SERVICE_NOT_ACTIVE;
+            }
+            return RetCode.OK;
+        }
+    }
+
+    @Override
+    public int isSupportRollBack(ServiceContext context, List<NodeBean> allNodeBeanList, List<Map<String, String>> nodes) throws UpgradeToolException {
+        String projectId = context.getString(ParamKey.PROJECT_ID);
+        List<String> nodeIdList = CommonUtils.getNodeIdListFromNodeBeanList(allNodeBeanList);
+//        boolean rstBoolean = dsWareActiveDao.getDeActiveResultByProjectId(projectId);
+        boolean rstBoolean = dsWareActiveDao.isDeActiveOrUpgradeStatusByNodeIds(nodeIdList);
+        //        2017年1月25日8:25:49新版本并且是去激活成功，
+
+        if (!rstBoolean) {
+            logger.info(" projectId = " + projectId + " not support active action  or can't roll back");
+            return RetCode.DSWARE_ACTIVE_DEACTIVE_NOT_ALLOW;
+        } else {
+            return RetCode.OK;
+        }
+    }
+
+    @Override
+    public void removeUnActiveNodeBean(Map<LogicNodeType, List<NodeBean>> logicNodeTypeListMap) {
+
+        for (Map.Entry<LogicNodeType, List<NodeBean>> entry : logicNodeTypeListMap.entrySet()) {
+            //            LogicNodeType key = (LogicNodeType)entry.getKey();
+            List<NodeBean> val = entry.getValue();
+            List<String> nodeIdList = CommonUtils.getNodeIdListFromNodeBeanList(val);
+            List<NodeBean> nodeBeanUnActiveList = null;
+            try {
+                nodeBeanUnActiveList = dsWareActiveDao.getActiveNodesByNodeIds(nodeIdList);
+            } catch (UpgradeToolException e) {
+                logger.error(e, e);
+            }
+            List<NodeBean> nodeBeansTemp = new ArrayList<NodeBean>();
+            nodeBeansTemp.addAll(val);
+            if (!CommonUtils.isNull(nodeBeanUnActiveList)) {
+                boolean removeListOk = nodeBeansTemp.retainAll(nodeBeanUnActiveList);//交集。。
+                if (removeListOk) {
+//                移除OK
+                    val.removeAll(nodeBeansTemp);
+                } else {
+                    val.clear();
+                    logger.info("remove List  has no colection");
+                }
+            }
+        }
+    }
+
+    @Override
+    public int getRollbackNodeNumber(String projectId, LogicNodeType logicNodeType, String[] groupIds) {
+        return dsWareActiveDao.getNodeNumber(projectId, logicNodeType, groupIds);
+    }
+
+    @Override
+    public boolean setTaskErrorCodeByGroupId(List<String> groupIdList, String errorCode) {
+        return dsWareActiveDao.setTaskErrorCodeByGroupId(groupIdList, errorCode);
+    }
+
+    @Override
+    public ManageNodeBean getDsmNodeBean(String projectId) {
+        return dsWareActiveDao.getDsmNodeBean(projectId);
+    }
+
+    @Override
+    public void setDbTaskQuery(String projectId, String groupId, State state, String errCode) {
+        dsWareActiveDao.setDbTaskQuery(projectId, groupId, state, errCode);
+    }
+
+    @Override
+    public boolean isVbsMultiplyUseAndCanCommitRollBack(List<String> groupIdList, State state) {
+//        2017年2月22日16:09:24如果是一套直接返回TRUE
+        if (groupIdList.size() < 2) {
+            return true;
+        }
+        logger.info("isVbsMultiplyUseAndCanCommitRollBack" + groupIdList.toString());
+        List<NodeBean> nodeBeanList = new ArrayList<NodeBean>();
+        try {
+            nodeBeanList = dsWareActiveDao.getActiveNodesByGroupIds(groupIdList);
+        } catch (UpgradeToolException e) {
+            logger.error(e, e);
+        }
+        List<OperationResult> operationResultList = dsWareActiveDao.queryOpaOperationResultsByGroupIds(groupIdList);
+        Map<LogicNodeType, List<NodeBean>> logicNodeTypeListMap = splitNodesByLogicNodeType(nodeBeanList);
+
+        Map<String, List<String>> vbsNodeIpAndIdStringListMap = new HashMap<String, List<String>>();
+
+        if (logicNodeTypeListMap.containsKey(LogicNodeType.VBS)) {
+            List<NodeBean> vbsNodeList = logicNodeTypeListMap.get(LogicNodeType.VBS);
+
+            for (NodeBean temp : vbsNodeList) {
+                String nodeIp = temp.getIp();
+                String nodeId = temp.getNodeId();
+                if (!vbsNodeIpAndIdStringListMap.containsKey(nodeIp)) {
+                    vbsNodeIpAndIdStringListMap.put(nodeIp, new ArrayList<String>());
+                }
+                vbsNodeIpAndIdStringListMap.get(nodeIp).add(nodeId);
+            }
+        }
+
+        Iterator iter = vbsNodeIpAndIdStringListMap.entrySet().iterator();
+        Set<Boolean> rst = new HashSet<Boolean>();
+        while (iter.hasNext()) {
+            Map.Entry entry = (Map.Entry) iter.next();
+            Object val = entry.getValue();
+            List<String> nodeIdList = (List<String>) val;
+//            2017年2月22日17:30:58 只判定共用vbs的节点。
+            if (nodeIdList.size() > 1) {
+                rst.add(dsWareActiveDao.isCanCommitOrRollBackInVbsMultiplySuits(nodeIdList, state));
+            }
+        }
+        logger.info("VBS multiply use in more then one suits and isVbsMultiplyUseAndCanCommitRollBack = " + rst);
+        return !rst.contains(false);
+    }
+
+    public boolean isSupportDistributePkg(Map<NodeType, List<NodeBean>> mapNodeBeanList) {
+
+        Iterator iter = mapNodeBeanList.entrySet().iterator();
+        List<String> nodeIdList = new ArrayList<String>();
+        while (iter.hasNext()) {
+            Map.Entry entry = (Map.Entry) iter.next();
+            ArrayList<NodeBean> val = (ArrayList<NodeBean>) entry.getValue();
+
+            for (NodeBean tempNode : val) {
+                nodeIdList.add(tempNode.getNodeId());
+            }
+        }
+        return dsWareActiveDao.isCommitByNodeIdList(nodeIdList);
+    }
+}
